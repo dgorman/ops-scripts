@@ -93,9 +93,29 @@ def ensure_out_dir(base_out_dir: str) -> str:
     return base_out_dir
 
 
-def prom_query_range(prom_url: str, query: str, start: datetime, end: datetime, step: str) -> dict:
+def prom_query_range(
+    prom_url: str,
+    query: str,
+    start: datetime,
+    end: datetime,
+    step: str,
+    *,
+    timeout: int = 60,
+    verify: bool = True,
+    headers: Optional[Dict[str, str]] = None,
+    base_path: Optional[str] = None,
+) -> dict:
     """Call Prometheus HTTP API for a range query and return parsed JSON data."""
-    endpoint = prom_url.rstrip("/") + "/api/v1/query_range"
+    bp = ""
+    if base_path:
+        b = base_path.strip()
+        if b and b != "/":
+            if not b.startswith("/"):
+                b = "/" + b
+            if b.endswith("/"):
+                b = b[:-1]
+            bp = b
+    endpoint = prom_url.rstrip("/") + f"{bp}/api/v1/query_range"
     params = {
         "query": query,
         # Prometheus accepts rfc3339 or unix seconds; use ISO to preserve tz
@@ -103,7 +123,7 @@ def prom_query_range(prom_url: str, query: str, start: datetime, end: datetime, 
         "end": end.isoformat(),
         "step": step,
     }
-    resp = requests.get(endpoint, params=params, timeout=60)
+    resp = requests.get(endpoint, params=params, timeout=timeout, verify=verify, headers=headers)
     resp.raise_for_status()
     data = resp.json()
     if data.get("status") != "success":
@@ -186,6 +206,68 @@ def integrate_power_w_series_to_kwh(df: pd.DataFrame) -> float:
     wh = watt_seconds / 3600.0
     kwh = wh / 1000.0
     return float(kwh)
+
+
+def clamp_label_selector(metric: str, selector: Optional[str]) -> str:
+    """Append a label selector to a bare metric. If metric already contains '{', return as-is.
+    selector should look like '{foo="bar"}' or 'foo="bar"'."""
+    if not selector:
+        return metric
+    if "{" in metric:
+        return metric
+    s = selector.strip()
+    if not s:
+        return metric
+    if not s.startswith("{"):
+        s = "{" + s
+    if not s.endswith("}"):
+        s = s + "}"
+    return metric + s
+
+
+def fetch_metric_df_chunked(
+    *,
+    prom_url: str,
+    metric: str,
+    start: datetime,
+    end: datetime,
+    step: str,
+    tz: ZoneInfo,
+    reduction: str,
+    timeout: int,
+    verify: bool,
+    headers: Optional[Dict[str, str]],
+    base_path: Optional[str],
+    chunk_days: int,
+) -> pd.DataFrame:
+    """Fetch a metric with chunked query_range calls to avoid Prometheus sample limits."""
+    step_td = parse_step_to_timedelta(step)
+    max_span = timedelta(days=max(1, chunk_days))
+    frames: List[pd.DataFrame] = []
+    cur = start
+    while cur <= end:
+        chunk_end = min(end, cur + max_span)
+        data = prom_query_range(
+            prom_url,
+            metric,
+            cur,
+            chunk_end,
+            step,
+            timeout=timeout,
+            verify=verify,
+            headers=headers,
+            base_path=base_path,
+        )
+        df_part = combine_prom_series(data, metric, tz, reduction)
+        frames.append(df_part)
+        # Advance start to next tick after chunk_end to avoid duplicate last sample
+        cur = chunk_end + step_td
+
+    if not frames:
+        return pd.DataFrame({"timestamp": [], "value": []})
+    df = pd.concat(frames, ignore_index=True)
+    df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+    return df
 
 
 def write_outputs_for_metric(base_out_dir: str, out_prefix: str, mr: MetricResult) -> Dict[str, str]:
@@ -330,6 +412,13 @@ def run_export(
     out_dir: str,
     metrics_map: Dict[str, str],
     use_mock: bool = False,
+    verify_tls: bool = True,
+    bearer_token: Optional[str] = None,
+    host_header: Optional[str] = None,
+    label_selector: Optional[str] = None,
+    base_path: Optional[str] = None,
+    timeout: int = 60,
+    chunk_days: int = 7,
 ) -> Tuple[Dict[str, MetricResult], Dict[str, Dict[str, str]], str]:
     step_td = parse_step_to_timedelta(step)
 
@@ -347,14 +436,35 @@ def run_export(
     if use_mock:
         mock = generate_mock_data(start, end, step_td, tz)
 
+    headers: Optional[Dict[str, str]] = None
+    if bearer_token or host_header:
+        headers = {}
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        if host_header:
+            headers["Host"] = host_header
+
     for metric_name, out_basename in metrics_map.items():
         if use_mock:
             df_raw = mock[metric_name].copy()
         else:
             # Determine reduction rule
             reduction = "mean" if metric_name in PERCENT_METRICS else "sum"
-            data = prom_query_range(prom_url, metric_name, start, end, step)  # type: ignore[arg-type]
-            df_raw = combine_prom_series(data, metric_name, tz, reduction)
+            prom_query = clamp_label_selector(metric_name, label_selector)
+            df_raw = fetch_metric_df_chunked(
+                prom_url=prom_url,  # type: ignore[arg-type]
+                metric=prom_query,
+                start=start,
+                end=end,
+                step=step,
+                tz=tz,
+                reduction=reduction,
+                timeout=timeout,
+                verify=verify_tls,
+                headers=headers,
+                base_path=base_path,
+                chunk_days=chunk_days,
+            )
 
         # Hourly aggregate as mean
         df_hourly = hourly_aggregate_mean(df_raw)
@@ -408,6 +518,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Comma-separated Prometheus metric names to export (defaults to known EcoFlow metrics)",
     )
     p.add_argument("--mock", action="store_true", help="Generate synthetic data instead of querying Prometheus")
+    p.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification for HTTPS Prometheus")
+    p.add_argument("--bearer-token", type=str, default=None, help="Bearer token for Authorization header")
+    p.add_argument("--host-header", type=str, default=None, help="Override HTTP Host header (useful when hitting an IP behind an ingress)")
+    p.add_argument("--base-path", type=str, default=None, help="Path prefix if Prometheus is exposed under a subpath, e.g., /prometheus")
+    p.add_argument("--label-selector", type=str, default=None, help="PromQL label selector to append to bare metric names, e.g., '{site=\"home\"}'")
+    p.add_argument("--timeout", type=int, default=60, help="HTTP request timeout in seconds")
+    p.add_argument("--chunk-days", type=int, default=7, help="Chunk size in days for query_range to avoid max samples limits")
     return p.parse_args(argv)
 
 
@@ -460,6 +577,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_dir=args.out_dir,
             metrics_map=metrics_map,
             use_mock=args.mock,
+            verify_tls=not args.insecure,
+            bearer_token=args.bearer_token,
+            host_header=args.host_header,
+            label_selector=args.label_selector,
+            base_path=args.base_path,
+            timeout=args.timeout,
+            chunk_days=args.chunk_days,
         )
     except requests.HTTPError as e:
         print(f"HTTP error from Prometheus: {e}", file=sys.stderr)
