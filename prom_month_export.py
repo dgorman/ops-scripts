@@ -37,6 +37,11 @@ import numpy as np
 import pandas as pd
 import requests
 from dateutil import parser as dateparser
+try:
+    import tomllib  # Python 3.11+
+except Exception:  # pragma: no cover
+    tomllib = None  # type: ignore
+from requests.auth import HTTPBasicAuth
 
 try:
     from zoneinfo import ZoneInfo  # Python 3.9+
@@ -104,6 +109,7 @@ def prom_query_range(
     verify: bool = True,
     headers: Optional[Dict[str, str]] = None,
     base_path: Optional[str] = None,
+    auth: Optional[HTTPBasicAuth] = None,
 ) -> dict:
     """Call Prometheus HTTP API for a range query and return parsed JSON data."""
     bp = ""
@@ -123,7 +129,7 @@ def prom_query_range(
         "end": end.isoformat(),
         "step": step,
     }
-    resp = requests.get(endpoint, params=params, timeout=timeout, verify=verify, headers=headers)
+    resp = requests.get(endpoint, params=params, timeout=timeout, verify=verify, headers=headers, auth=auth)
     resp.raise_for_status()
     data = resp.json()
     if data.get("status") != "success":
@@ -239,6 +245,7 @@ def fetch_metric_df_chunked(
     headers: Optional[Dict[str, str]],
     base_path: Optional[str],
     chunk_days: int,
+    auth: Optional[HTTPBasicAuth],
 ) -> pd.DataFrame:
     """Fetch a metric with chunked query_range calls to avoid Prometheus sample limits."""
     step_td = parse_step_to_timedelta(step)
@@ -257,6 +264,7 @@ def fetch_metric_df_chunked(
             verify=verify,
             headers=headers,
             base_path=base_path,
+            auth=auth,
         )
         df_part = combine_prom_series(data, metric, tz, reduction)
         frames.append(df_part)
@@ -292,21 +300,30 @@ def write_outputs_for_metric(base_out_dir: str, out_prefix: str, mr: MetricResul
     return paths
 
 
-def compute_monthly_summary(metrics: Dict[str, MetricResult]) -> pd.DataFrame:
+def compute_monthly_summary(
+    metrics: Dict[str, MetricResult],
+    roles: Optional[Dict[str, Optional[str]]] = None,
+) -> pd.DataFrame:
     """
     Build a one-row DataFrame of kWh totals and KPIs based on available metrics.
     Columns:
     - pv_kwh, load_kwh, grid_import_kwh, grid_export_kwh, self_consumption, grid_share, avg_soc_pct
     """
-    def kwh_of(name: str) -> float:
-        if name not in metrics:
+    def kwh_of_by_key(key: str, default_metric: str) -> float:
+        # Resolve preferred metric name from roles map, else fallback
+        metric_name = None
+        if roles and roles.get(key):
+            metric_name = roles.get(key)
+        else:
+            metric_name = default_metric
+        if not metric_name or metric_name not in metrics:
             return 0.0
-        return integrate_power_w_series_to_kwh(metrics[name].raw)
+        return integrate_power_w_series_to_kwh(metrics[metric_name].raw)
 
-    pv_kwh = kwh_of("pv_input_w")
-    load_kwh = kwh_of("load_power_w")
-    grid_import_kwh = kwh_of("grid_import_w")
-    grid_export_kwh = kwh_of("grid_export_w")
+    pv_kwh = kwh_of_by_key("pv", "pv_input_w")
+    load_kwh = kwh_of_by_key("load", "load_power_w")
+    grid_import_kwh = kwh_of_by_key("grid_import", "grid_import_w")
+    grid_export_kwh = kwh_of_by_key("grid_export", "grid_export_w")
 
     # KPIs
     self_consumption = None
@@ -317,8 +334,13 @@ def compute_monthly_summary(metrics: Dict[str, MetricResult]) -> pd.DataFrame:
         grid_share = grid_import_kwh / load_kwh
 
     avg_soc_pct = None
-    if "battery_soc_pct" in metrics and not metrics["battery_soc_pct"].raw.empty:
-        avg_soc_pct = float(pd.to_numeric(metrics["battery_soc_pct"].raw["value"], errors="coerce").mean())
+    soc_metric_name = None
+    if roles and roles.get("soc"):
+        soc_metric_name = roles.get("soc")
+    else:
+        soc_metric_name = "battery_soc_pct"
+    if soc_metric_name in metrics and not metrics[soc_metric_name].raw.empty:
+        avg_soc_pct = float(pd.to_numeric(metrics[soc_metric_name].raw["value"], errors="coerce").mean())
 
     data = {
         "pv_kwh": pv_kwh,
@@ -340,6 +362,7 @@ def make_manifest(
     tz_name: str,
     metrics_map: Dict[str, str],
     outputs: Dict[str, Dict[str, str]],
+    roles: Optional[Dict[str, Optional[str]]] = None,
 ) -> dict:
     return {
         "generated_at": datetime.now(tz=timezone.utc).isoformat(),
@@ -349,6 +372,33 @@ def make_manifest(
         "step": step,
         "timezone": tz_name,
         "metrics": metrics_map,
+        "roles": roles or {},
+        "artifacts": outputs,
+        "version": 1,
+    }
+
+
+def make_manifest_env(
+    prom_url: str,
+    start: datetime,
+    end: datetime,
+    step: str,
+    tz_name: str,
+    metrics_map: Dict[str, str],
+    outputs: Dict[str, Dict[str, str]],
+    roles: Optional[Dict[str, Optional[str]]],
+    environment: Optional[str],
+) -> dict:
+    return {
+        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
+        "prom_url": prom_url,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "step": step,
+        "timezone": tz_name,
+        "metrics": metrics_map,
+        "roles": roles or {},
+        "environment": environment,
         "artifacts": outputs,
         "version": 1,
     }
@@ -419,6 +469,11 @@ def run_export(
     base_path: Optional[str] = None,
     timeout: int = 60,
     chunk_days: int = 7,
+    roles: Optional[Dict[str, Optional[str]]] = None,
+    percent_metrics_extra: Optional[List[str]] = None,
+    environment: Optional[str] = None,
+    basic_user: Optional[str] = None,
+    basic_pass: Optional[str] = None,
 ) -> Tuple[Dict[str, MetricResult], Dict[str, Dict[str, str]], str]:
     step_td = parse_step_to_timedelta(step)
 
@@ -444,12 +499,20 @@ def run_export(
         if host_header:
             headers["Host"] = host_header
 
+    auth_obj: Optional[HTTPBasicAuth] = None
+    if basic_user and basic_pass:
+        auth_obj = HTTPBasicAuth(basic_user, basic_pass)
+
+    percent_set = set(PERCENT_METRICS)
+    if percent_metrics_extra:
+        percent_set.update(m.strip() for m in percent_metrics_extra if m and m.strip())
+
     for metric_name, out_basename in metrics_map.items():
         if use_mock:
             df_raw = mock[metric_name].copy()
         else:
             # Determine reduction rule
-            reduction = "mean" if metric_name in PERCENT_METRICS else "sum"
+            reduction = "mean" if metric_name in percent_set else "sum"
             prom_query = clamp_label_selector(metric_name, label_selector)
             df_raw = fetch_metric_df_chunked(
                 prom_url=prom_url,  # type: ignore[arg-type]
@@ -464,6 +527,7 @@ def run_export(
                 headers=headers,
                 base_path=base_path,
                 chunk_days=chunk_days,
+                auth=auth_obj,
             )
 
         # Hourly aggregate as mean
@@ -479,12 +543,12 @@ def run_export(
         artifacts[metric_name] = paths
 
     # Monthly summary CSV at base_out_dir
-    summary_df = compute_monthly_summary(metrics)
+    summary_df = compute_monthly_summary(metrics, roles=roles)
     summary_csv_path = os.path.join(base_out_dir, "monthly_summary.csv")
     summary_df.to_csv(summary_csv_path, index=False)
 
     # Manifest
-    manifest = make_manifest(
+    manifest = make_manifest_env(
         prom_url or "mock://generator",
         start,
         end,
@@ -492,6 +556,8 @@ def run_export(
         tz.key if hasattr(tz, "key") else str(tz),
         metrics_map,
         {k: {**v} for k, v in artifacts.items()},
+        roles=roles,
+        environment=environment,
     )
     manifest_path = os.path.join(base_out_dir, "manifest.json")
     with open(manifest_path, "w") as f:
@@ -512,6 +578,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--step", default="60s", help="Prometheus step resolution, e.g., 60s, 5m, 1h")
     p.add_argument("--tz", default="UTC", help="IANA timezone name, e.g., America/Denver")
     p.add_argument("--out-dir", default="out", help="Output directory root")
+    # Config
+    p.add_argument("--env", choices=["dev", "prod"], default=None, help="Environment to load config for (config/prom_export.<env>.toml)")
+    p.add_argument("--config", type=str, default=None, help="Explicit TOML config file path")
     p.add_argument(
         "--metrics",
         default=",".join(DEFAULT_METRICS_MAP.keys()),
@@ -520,28 +589,67 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--mock", action="store_true", help="Generate synthetic data instead of querying Prometheus")
     p.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification for HTTPS Prometheus")
     p.add_argument("--bearer-token", type=str, default=None, help="Bearer token for Authorization header")
+    p.add_argument("--basic-user", type=str, default=None, help="HTTP Basic auth username (e.g., Grafana Cloud instance ID)")
+    p.add_argument("--basic-pass", type=str, default=None, help="HTTP Basic auth password or API key")
+    p.add_argument("--basic-pass-file", type=str, default=None, help="Path to file containing HTTP Basic auth password/API key")
     p.add_argument("--host-header", type=str, default=None, help="Override HTTP Host header (useful when hitting an IP behind an ingress)")
     p.add_argument("--base-path", type=str, default=None, help="Path prefix if Prometheus is exposed under a subpath, e.g., /prometheus")
     p.add_argument("--label-selector", type=str, default=None, help="PromQL label selector to append to bare metric names, e.g., '{site=\"home\"}'")
     p.add_argument("--timeout", type=int, default=60, help="HTTP request timeout in seconds")
     p.add_argument("--chunk-days", type=int, default=7, help="Chunk size in days for query_range to avoid max samples limits")
+    # Role mappings to adapt to custom metric names
+    p.add_argument("--pv-metric", type=str, default=None, help="Metric name to treat as PV input (W)")
+    p.add_argument("--load-metric", type=str, default=None, help="Metric name to treat as load (W)")
+    p.add_argument("--grid-import-metric", type=str, default=None, help="Metric name to treat as grid import (W)")
+    p.add_argument("--grid-export-metric", type=str, default=None, help="Metric name to treat as grid export (W)")
+    p.add_argument("--soc-metric", type=str, default=None, help="Metric name to treat as battery state-of-charge (%)")
+    p.add_argument("--percent-metrics", type=str, default=None, help="Comma-separated metric names to average instead of sum when combining series (e.g., percent metrics)")
     return p.parse_args(argv)
+
+
+def load_toml_config(path: str) -> dict:
+    if not tomllib:
+        raise RuntimeError("tomllib not available; use Python 3.11+ or pass flags directly")
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def resolve_env_config(env: Optional[str], explicit_path: Optional[str]) -> Optional[dict]:
+    candidate: Optional[str] = None
+    if explicit_path:
+        candidate = explicit_path
+    elif env:
+        rel = os.path.join("config", f"prom_export.{env}.toml")
+        if os.path.exists(rel):
+            candidate = rel
+    if candidate and os.path.exists(candidate):
+        return load_toml_config(candidate)
+    return None
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
 
+    # Load environment config if provided
+    cfg = resolve_env_config(args.env, args.config)
+
+    def cfg_get(key, default=None):
+        if cfg is None:
+            return default
+        return cfg.get(key, default)
+
+    # Timezone: CLI wins, else config, else UTC
+    tz_name = args.tz or cfg_get("tz", "UTC")
     try:
-        tz = ZoneInfo(args.tz)
+        tz = ZoneInfo(tz_name)
     except Exception:
-        print(f"ERROR: Unknown timezone: {args.tz}", file=sys.stderr)
+        print(f"ERROR: Unknown timezone: {tz_name}", file=sys.stderr)
         return 2
 
-    # Parse start/end; if date-only, make them at midnight in tz; make end inclusive by adding 23:59:59?
+    # Parse start/end; if date-only, make them at midnight in tz; make end inclusive end-of-day
     def parse_dt(s: str) -> datetime:
         dt = dateparser.parse(s)
         if dt.tzinfo is None:
-            # Interpret naive as tz-local midnight
             dt = datetime(dt.year, dt.month, dt.day, tzinfo=tz)
         else:
             dt = dt.astimezone(tz)
@@ -550,40 +658,102 @@ def main(argv: Optional[List[str]] = None) -> int:
     start_dt = parse_dt(args.start)
     end_dt = parse_dt(args.end)
 
-    # If dates only (00:00 times), make end inclusive to end-of-day
     if start_dt.time() == datetime(start_dt.year, start_dt.month, start_dt.day, tzinfo=tz).time() and \
        end_dt.time() == datetime(end_dt.year, end_dt.month, end_dt.day, tzinfo=tz).time():
         end_dt = end_dt + timedelta(days=1) - timedelta(seconds=1)
 
-    # Metrics map: keep output basenames stable; if user provided custom metrics, reuse basename as metric name
-    metric_names = [m.strip() for m in args.metrics.split(",") if m.strip()]
-    metrics_map: Dict[str, str] = {}
-    for m in metric_names:
-        metrics_map[m] = DEFAULT_METRICS_MAP.get(m, m)
-
-    if not args.mock and not args.prom_url:
-        print("ERROR: --prom-url is required unless --mock is used", file=sys.stderr)
+    # Determine Prometheus URL (required unless mock)
+    prom_url = args.prom_url or cfg_get("prom_url")
+    if not (args.mock or cfg_get("mock", False)) and not prom_url:
+        print("ERROR: --prom-url is required unless --mock is used (or provide prom_url in config)", file=sys.stderr)
         return 2
 
-    ensure_out_dir(args.out_dir)
+    # Step/timeout/chunk (CLI wins; if CLI has defaults, allow config override for metrics and others)
+    step_default = "60s"
+    step = args.step if args.step != step_default else cfg_get("step", args.step)
+    timeout = args.timeout if args.timeout != 60 else cfg_get("timeout", args.timeout)
+    chunk_days = args.chunk_days if args.chunk_days != 7 else cfg_get("chunk_days", args.chunk_days)
+
+    # Output root directory
+    out_dir_root_default = "out"
+    out_dir_root = args.out_dir if args.out_dir != out_dir_root_default else cfg_get("out_dir", args.out_dir)
+
+    ensure_out_dir(out_dir_root)
+
+    # Metrics map: start from CLI, but if equal to default list and config provides metrics, use config
+    default_metrics_csv = ",".join(DEFAULT_METRICS_MAP.keys())
+    metrics_csv = args.metrics
+    if cfg and cfg.get("metrics") and metrics_csv == default_metrics_csv:
+        metrics_csv = cfg["metrics"]
+    metric_names = [m.strip() for m in metrics_csv.split(",") if m.strip()]
+    metrics_map: Dict[str, str] = {m: DEFAULT_METRICS_MAP.get(m, m) for m in metric_names}
+
+    # Roles: CLI wins, else config
+    roles = {
+        "pv": args.pv_metric or (cfg_get("roles", {}) or {}).get("pv"),
+        "load": args.load_metric or (cfg_get("roles", {}) or {}).get("load"),
+        "grid_import": args.grid_import_metric or (cfg_get("roles", {}) or {}).get("grid_import"),
+        "grid_export": args.grid_export_metric or (cfg_get("roles", {}) or {}).get("grid_export"),
+        "soc": args.soc_metric or (cfg_get("roles", {}) or {}).get("soc"),
+    }
+
+    # Percent metrics extra
+    percent_metrics_extra = None
+    pm_csv = args.percent_metrics or cfg_get("percent_metrics")
+    if pm_csv:
+        percent_metrics_extra = [m.strip() for m in pm_csv.split(',') if m.strip()]
+
+    # Connectivity flags
+    insecure = args.insecure or bool(cfg_get("insecure", False))
+    base_path = args.base_path or cfg_get("base_path")
+    host_header = args.host_header or cfg_get("host_header")
+    label_selector = args.label_selector or cfg_get("label_selector")
+
+    # Bearer token: CLI > env > token file
+    bearer_token: Optional[str] = args.bearer_token or os.environ.get("PROM_BEARER_TOKEN")
+    token_file = cfg_get("bearer_token_file") or os.environ.get("PROM_BEARER_TOKEN_FILE")
+    if not bearer_token and token_file and os.path.exists(token_file):
+        try:
+            with open(token_file, "r", encoding="utf-8") as f:
+                bearer_token = f.read().strip()
+        except Exception:
+            pass
+
+    # Basic auth resolution: CLI > env > file
+    basic_user: Optional[str] = args.basic_user or cfg_get("basic_user") or os.environ.get("PROM_BASIC_USER")
+    basic_pass: Optional[str] = args.basic_pass or os.environ.get("PROM_BASIC_PASS")
+    if not basic_pass:
+        basic_pass = cfg_get("basic_pass")
+    basic_pass_file = args.basic_pass_file or cfg_get("basic_pass_file") or os.environ.get("PROM_BASIC_PASS_FILE")
+    if not basic_pass and basic_pass_file and os.path.exists(basic_pass_file):
+        try:
+            with open(basic_pass_file, "r", encoding="utf-8") as f:
+                basic_pass = f.read().strip()
+        except Exception:
+            pass
 
     try:
         _, artifacts, base_out_dir = run_export(
-            prom_url=args.prom_url,
+            prom_url=prom_url,
             start=start_dt,
             end=end_dt,
-            step=args.step,
+            step=step,
             tz=tz,
-            out_dir=args.out_dir,
+            out_dir=out_dir_root,
             metrics_map=metrics_map,
-            use_mock=args.mock,
-            verify_tls=not args.insecure,
-            bearer_token=args.bearer_token,
-            host_header=args.host_header,
-            label_selector=args.label_selector,
-            base_path=args.base_path,
-            timeout=args.timeout,
-            chunk_days=args.chunk_days,
+            use_mock=args.mock or bool(cfg_get("mock", False)),
+            verify_tls=not insecure,
+            bearer_token=bearer_token,
+            host_header=host_header,
+            label_selector=label_selector,
+            base_path=base_path,
+            timeout=timeout,
+            chunk_days=chunk_days,
+            roles=roles,
+            percent_metrics_extra=percent_metrics_extra,
+            environment=args.env or cfg_get("environment"),
+            basic_user=basic_user,
+            basic_pass=basic_pass,
         )
     except requests.HTTPError as e:
         print(f"HTTP error from Prometheus: {e}", file=sys.stderr)
@@ -592,7 +762,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    # Simple success message
     print(json.dumps({"ok": True, "out_dir": base_out_dir, "artifacts": artifacts}, indent=2))
     return 0
 
